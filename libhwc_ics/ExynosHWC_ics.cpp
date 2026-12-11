@@ -25,8 +25,10 @@
  *    buffer to us through the private_module_t callback queue while
  *    set() is inside eglSwapBuffers();
  *  - no acquire/release fences in the layer list: input buffers are passed
- *    with fence_fd = -1 and set() waits on the S3CFB_WIN_CONFIG retire
- *    fence, so every buffer of the previous frame is free when set()
+ *    with fence_fd = -1. S3CFB_WIN_CONFIG returns a retire fence that
+ *    signals when that frame is replaced by the next one, so set() waits
+ *    on the previous frame's retire fence: it signals once this frame is
+ *    latched, so every buffer of the previous frame is free when set()
  *    returns (required by the 0.x contract) and flips are vsync paced;
  *  - set(NULL, NULL, NULL) blanks the panel, the next frame unblanks it;
  *  - layers that need the gscaler (YUV, scaling, rotation) fall back to
@@ -155,6 +157,9 @@ struct exynos5_hwc_composer_device_t {
 
     struct s3c_fb_win_config last_config[NUM_HW_WINDOWS];
     size_t                  last_fb_window;
+
+    /* retire fence of the frame on screen: signals when the next is latched */
+    int                     retire_fence;
 };
 
 /*****************************************************************************/
@@ -1087,10 +1092,13 @@ static int exynos5_post_fimd(exynos5_hwc_composer_device_t *pdev,
 #endif
 
     /*
-     * The retire fence signals once this configuration is latched, i.e.
-     * the previous frame's buffers are no longer scanned out.
+     * win_data.fence retires this frame (signals once the next one is
+     * latched); the previous frame's fence signals now that this one is,
+     * i.e. once the previous frame's buffers are no longer scanned out.
      */
-    return exynos5_wait_fence(win_data.fence);
+    int prev = pdev->retire_fence;
+    pdev->retire_fence = win_data.fence;
+    return exynos5_wait_fence(prev);
 }
 
 /* called from gralloc's fb_post() while we are inside eglSwapBuffers() */
@@ -1122,6 +1130,12 @@ static int exynos5_blank(exynos5_hwc_composer_device_t *pdev, bool blank)
 {
     if (pdev->blanked == blank)
         return 0;
+
+    if (blank && pdev->retire_fence >= 0) {
+        /* nothing replaces the frame on screen until we unblank */
+        close(pdev->retire_fence);
+        pdev->retire_fence = -1;
+    }
 
     int err = ioctl(pdev->fd, FBIOBLANK,
             blank ? FB_BLANK_POWERDOWN : FB_BLANK_UNBLANK);
@@ -1238,6 +1252,8 @@ static int exynos5_close(hw_device_t *device)
     exynos5_cleanup_gsc_m2m(dev);
 #endif
     gralloc_close(dev->alloc_device);
+    if (dev->retire_fence >= 0)
+        close(dev->retire_fence);
     close(dev->fd);
     free(dev);
     return 0;
@@ -1259,6 +1275,7 @@ static int exynos5_open(const struct hw_module_t *module, const char *name,
         ALOGE("failed to allocate hwcomposer device state");
         return -ENOMEM;
     }
+    dev->retire_fence = -1;
 
     ret = hw_get_module(GRALLOC_HARDWARE_MODULE_ID, &gralloc);
     if (ret) {

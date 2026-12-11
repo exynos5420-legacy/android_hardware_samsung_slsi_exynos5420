@@ -61,6 +61,11 @@
 #include "exynos_format.h"
 #include "s3c-fb.h"
 
+#ifdef HWC_ICS_GSCALER
+#include <math.h>
+#include "exynos_gscaler.h"
+#endif
+
 /* linux/sync.h is not in ICS bionic; the 3.4 kernel ABI */
 #ifndef SYNC_IOC_WAIT
 #define SYNC_IOC_WAIT _IOW('>', 0, __s32)
@@ -75,6 +80,22 @@ const size_t BURSTLEN_BYTES = FIMD_BURSTLEN * FIMD_WORD_SIZE_BYTES;
 /* FIMD DMA channel per window and its limits (from the 5420 HWC) */
 const size_t MAX_NUM_FIMD_DMA_CH = 2;
 const int FIMD_DMA_CH_IDX[NUM_HW_WINDOWS] = {0, 1, 1, 1, 0};
+
+#ifdef HWC_ICS_GSCALER
+/* gscaler limits, from exynos5-insignal ExynosHWC.h / exynos5420 HWC module */
+const size_t GSC_W_ALIGNMENT = 16;
+const size_t GSC_H_ALIGNMENT = 16;
+const size_t GSC_DST_W_ALIGNMENT_RGB888 = 16;
+const size_t GSC_DST_H_ALIGNMENT_RGB888 = 1;
+const size_t GSC_DST_CROP_W_ALIGNMENT_RGB888 = 1;
+const size_t NUM_GSC_DST_BUFS = 3;
+/* M2M gscaler unit used for the LCD (FIMD_GSC_IDX in the HWC 1.1 code) */
+const int FIMD_GSC_UNIT = 0;
+
+#ifndef ALIGN
+#define ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
+#endif
+#endif
 
 #define WIDTH(rect)  ((rect).right - (rect).left)
 #define HEIGHT(rect) ((rect).bottom - (rect).top)
@@ -91,8 +112,19 @@ typedef android::Vector<struct hwc_callback_entry> hwc_callback_queue_t;
 
 struct exynos5_hwc_post_data_t {
     int     overlay_map[NUM_HW_WINDOWS];
+    bool    gsc_map[NUM_HW_WINDOWS];    /* window fed through the gscaler */
     size_t  fb_window;
 };
+
+#ifdef HWC_ICS_GSCALER
+struct exynos5_gsc_data_t {
+    void            *gsc;
+    exynos_gsc_img  src_cfg;
+    exynos_gsc_img  dst_cfg;
+    buffer_handle_t dst_buf[NUM_GSC_DST_BUFS];
+    size_t          current_buf;
+};
+#endif
 
 struct exynos5_hwc_composer_device_t {
     hwc_composer_device_t   base;
@@ -101,7 +133,13 @@ struct exynos5_hwc_composer_device_t {
     exynos5_hwc_post_data_t bufs;
 
     private_module_t        *gralloc_module;
+    alloc_device_t          *alloc_device;
     hwc_procs_t const       *procs;
+
+#ifdef HWC_ICS_GSCALER
+    exynos5_gsc_data_t      gsc;
+    bool                    gsc_used;
+#endif
 
     int32_t                 xres;
     int32_t                 yres;
@@ -166,6 +204,51 @@ static bool is_scaled(const hwc_layer_t &layer)
             HEIGHT(layer.displayFrame) != HEIGHT(layer.sourceCrop);
 }
 
+static bool is_rotated(const hwc_layer_t &layer)
+{
+    return (layer.transform & HAL_TRANSFORM_ROT_90) ||
+            (layer.transform & HAL_TRANSFORM_ROT_180);
+}
+
+static bool exynos5_format_is_rgb(int format)
+{
+    switch (format) {
+    case HAL_PIXEL_FORMAT_RGBA_8888:
+    case HAL_PIXEL_FORMAT_RGBX_8888:
+    case HAL_PIXEL_FORMAT_RGB_888:
+    case HAL_PIXEL_FORMAT_RGB_565:
+    case HAL_PIXEL_FORMAT_BGRA_8888:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool exynos5_format_is_supported_by_gscaler(int format)
+{
+    switch (format) {
+    case HAL_PIXEL_FORMAT_RGBX_8888:
+    case HAL_PIXEL_FORMAT_RGB_565:
+    case HAL_PIXEL_FORMAT_EXYNOS_YV12:
+    case HAL_PIXEL_FORMAT_YV12:
+    case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP:
+    case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_FULL:
+    case HAL_PIXEL_FORMAT_YCrCb_420_SP:
+    case HAL_PIXEL_FORMAT_YCbCr_420_SP:
+    case HAL_PIXEL_FORMAT_YCbCr_420_SP_TILED:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool exynos5_format_requires_gscaler(int format)
+{
+    return exynos5_format_is_supported_by_gscaler(format) &&
+            format != HAL_PIXEL_FORMAT_RGBX_8888 &&
+            format != HAL_PIXEL_FORMAT_RGB_565;
+}
+
 static enum s3c_fb_pixel_format exynos5_format_to_s3c_format(int format)
 {
     switch (format) {
@@ -206,6 +289,28 @@ static uint8_t exynos5_format_to_bpp(int format)
     }
 }
 
+/* FIMD needs window edges on a 32-bit boundary */
+static bool is_x_aligned(const hwc_layer_t &layer, int format)
+{
+    if (!exynos5_format_is_supported(format))
+        return true;
+
+    uint8_t bpp = exynos5_format_to_bpp(format);
+    if (!bpp)
+        return false;
+
+    uint8_t pixel_alignment = 32 / bpp;
+
+    return (layer.displayFrame.left % pixel_alignment) == 0 &&
+            (layer.displayFrame.right % pixel_alignment) == 0;
+}
+
+static bool exynos5_requires_gscaler(hwc_layer_t &layer, int format)
+{
+    return exynos5_format_requires_gscaler(format) || is_scaled(layer) ||
+            is_transformed(layer) || !is_x_aligned(layer, format);
+}
+
 static enum s3c_fb_blending exynos5_blending_to_s3c_blending(int32_t blending)
 {
     switch (blending) {
@@ -237,17 +342,73 @@ static bool exynos5_is_offscreen(hwc_layer_t &layer,
 static size_t exynos5_visible_width(hwc_layer_t &layer, int format,
         exynos5_hwc_composer_device_t *pdev)
 {
-    int bpp = exynos5_format_to_bpp(format);
+    int bpp = exynos5_requires_gscaler(layer, format) ? 32 :
+            exynos5_format_to_bpp(format);
     int left = max(layer.displayFrame.left, 0);
     int right = min(layer.displayFrame.right, pdev->xres);
 
     return (right - left) * bpp / 8;
 }
 
+#ifdef HWC_ICS_GSCALER
+static bool exynos5_supports_gscaler(exynos5_hwc_composer_device_t *pdev,
+        hwc_layer_t &layer, int format)
+{
+    private_handle_t *handle = private_handle_t::dynamicCast(layer.handle);
+
+    /* no secure path on ICS: protected buffers stay with GLES (black) */
+    if (handle->flags & GRALLOC_USAGE_PROTECTED)
+        return false;
+
+    int max_w = is_rotated(layer) ? 2048 : 4800;
+    int max_h = is_rotated(layer) ? 2048 : 3344;
+    int min_w = is_rotated(layer) ? 32 : 64;
+    int min_h = is_rotated(layer) ? 64 : 32;
+
+    bool rot90or270 = !!(layer.transform & HAL_TRANSFORM_ROT_90);
+    // n.b.: HAL_TRANSFORM_ROT_270 = HAL_TRANSFORM_ROT_90 |
+    //                               HAL_TRANSFORM_ROT_180
+
+    int src_w = WIDTH(layer.sourceCrop), src_h = HEIGHT(layer.sourceCrop);
+    int dest_w, dest_h;
+    if (rot90or270) {
+        dest_w = HEIGHT(layer.displayFrame);
+        dest_h = WIDTH(layer.displayFrame);
+    } else {
+        dest_w = WIDTH(layer.displayFrame);
+        dest_h = HEIGHT(layer.displayFrame);
+    }
+
+    const int max_downscale = 16;
+    const int max_upscale = 8;
+
+    if (format == HAL_PIXEL_FORMAT_YV12 && (handle->stride % 32))
+        return false;
+
+    return exynos5_format_is_supported_by_gscaler(format) &&
+            src_w >= min_w &&
+            src_h >= min_h &&
+            (dest_w % GSC_DST_CROP_W_ALIGNMENT_RGB888) == 0 &&
+            handle->stride <= max_w &&
+            handle->stride % GSC_W_ALIGNMENT == 0 &&
+            src_w < dest_w * max_downscale &&
+            dest_w <= src_w * max_upscale &&
+            handle->vstride <= max_h &&
+            handle->vstride % GSC_H_ALIGNMENT == 0 &&
+            src_h < dest_h * max_downscale &&
+            dest_h <= src_h * max_upscale &&
+            // per 46.2
+            (!rot90or270 || layer.sourceCrop.top % 2 == 0) &&
+            (!rot90or270 || layer.sourceCrop.left % 2 == 0);
+            // per 46.3.1.6
+}
+#endif
+
 /*
- * A layer can go straight onto a FIMD window when FIMD can scan it out
- * unmodified: supported RGB format, no scaling or rotation (those need the
- * gscaler), supported blending and wide enough for one DMA burst.
+ * A layer can go onto a FIMD window when FIMD can scan it out directly
+ * (supported RGB format, aligned, unscaled) or, with HWC_ICS_GSCALER, when
+ * the M2M gscaler can convert it first; it must also use a supported
+ * blending mode and be wide enough for one DMA burst.
  */
 static bool exynos5_supports_overlay(hwc_layer_t &layer, size_t i,
         exynos5_hwc_composer_device_t *pdev)
@@ -262,12 +423,18 @@ static bool exynos5_supports_overlay(hwc_layer_t &layer, size_t i,
         ALOGV("\tlayer %u: handle is NULL", i);
         return false;
     }
-    if (!exynos5_format_is_supported(handle->format)) {
-        ALOGV("\tlayer %u: pixel format %u not supported", i, handle->format);
+    if (exynos5_requires_gscaler(layer, handle->format)) {
+#ifdef HWC_ICS_GSCALER
+        if (!exynos5_supports_gscaler(pdev, layer, handle->format)) {
+            ALOGV("\tlayer %u: gscaler required but not supported", i);
+            return false;
+        }
+#else
+        ALOGV("\tlayer %u: needs the gscaler (not built)", i);
         return false;
-    }
-    if (is_scaled(layer) || is_transformed(layer)) {
-        ALOGV("\tlayer %u: needs the gscaler (not available yet)", i);
+#endif
+    } else if (!exynos5_format_is_supported(handle->format)) {
+        ALOGV("\tlayer %u: pixel format %u not supported", i, handle->format);
         return false;
     }
     if (exynos5_visible_width(layer, handle->format, pdev) <= BURSTLEN_BYTES) {
@@ -329,8 +496,10 @@ static int exynos5_prepare(hwc_composer_device_t *dev, hwc_layer_list_t *list)
     exynos5_hwc_composer_device_t *pdev =
             (exynos5_hwc_composer_device_t *)dev;
 
-    for (size_t i = 0; i < NUM_HW_WINDOWS; i++)
+    for (size_t i = 0; i < NUM_HW_WINDOWS; i++) {
         pdev->bufs.overlay_map[i] = -1;
+        pdev->bufs.gsc_map[i] = false;
+    }
 
     /* NULL/empty list: SurfaceFlinger composes everything with GLES */
     if (!list || !list->numHwLayers) {
@@ -395,6 +564,7 @@ static int exynos5_prepare(hwc_composer_device_t *dev, hwc_layer_list_t *list)
     // necessary because adding a layer to the framebuffer can cause other
     // windows to retroactively violate constraints.)
     bool changed;
+    bool gsc_used;
     uint32_t pixel_used[MAX_NUM_FIMD_DMA_CH];
     do {
         android::Vector<hwc_rect> rects[MAX_NUM_FIMD_DMA_CH];
@@ -403,6 +573,7 @@ static int exynos5_prepare(hwc_composer_device_t *dev, hwc_layer_list_t *list)
         size_t win_idx = 0;
         size_t windows_left;
         memset(pixel_used, 0, sizeof(pixel_used));
+        gsc_used = false;
 
         if (fb_needed) {
             hwc_rect_t fb_rect;
@@ -434,6 +605,13 @@ static int exynos5_prepare(hwc_composer_device_t *dev, hwc_layer_list_t *list)
 
             // hwc_rect_t right and bottom values are normally exclusive;
             // the intersection logic is simpler if we make them inclusive
+            private_handle_t *handle =
+                    private_handle_t::dynamicCast(layer.handle);
+            bool gsc_required = exynos5_requires_gscaler(layer, handle->format);
+            // a single M2M gscaler is used for the LCD
+            if (gsc_required)
+                can_compose = can_compose && !gsc_used;
+
             hwc_rect_t visible_rect = layer.displayFrame;
             visible_rect.right--; visible_rect.bottom--;
 
@@ -481,6 +659,8 @@ static int exynos5_prepare(hwc_composer_device_t *dev, hwc_layer_list_t *list)
             win_idx = (win_idx == first_fb) ? (win_idx + 1) : win_idx;
             win_idx = min(win_idx, NUM_HW_WINDOWS - 1);
             windows_left--;
+            if (gsc_required)
+                gsc_used = true;
         }
 
         if (changed)
@@ -504,6 +684,12 @@ static int exynos5_prepare(hwc_composer_device_t *dev, hwc_layer_list_t *list)
                 !(layer.flags & HWC_SKIP_LAYER)) {
             ALOGV("assigning layer %u to window %u", i, nextWindow);
             pdev->bufs.overlay_map[nextWindow] = i;
+            private_handle_t *handle =
+                    private_handle_t::dynamicCast(layer.handle);
+            if (exynos5_requires_gscaler(layer, handle->format)) {
+                ALOGV("\tusing gscaler %d", FIMD_GSC_UNIT);
+                pdev->bufs.gsc_map[nextWindow] = true;
+            }
             nextWindow++;
             /* opaque overlay under the framebuffer window: punch a hole */
             if (fb_needed && i < first_fb)
@@ -513,6 +699,10 @@ static int exynos5_prepare(hwc_composer_device_t *dev, hwc_layer_list_t *list)
 
     if (!fb_needed)
         pdev->bufs.fb_window = NO_FB_NEEDED;
+
+#ifdef HWC_ICS_GSCALER
+    pdev->gsc_used = gsc_used;
+#endif
 
     return 0;
 }
@@ -601,6 +791,225 @@ static int exynos5_wait_fence(int fence)
     return err;
 }
 
+#ifdef HWC_ICS_GSCALER
+static bool exynos5_format_is_ycrcb(int format)
+{
+    return format == HAL_PIXEL_FORMAT_EXYNOS_YV12;
+}
+
+static inline bool gsc_dst_cfg_changed(exynos_gsc_img &c1, exynos_gsc_img &c2)
+{
+    return c1.x != c2.x ||
+            c1.y != c2.y ||
+            c1.w != c2.w ||
+            c1.h != c2.h ||
+            c1.format != c2.format ||
+            c1.rot != c2.rot ||
+            c1.cacheable != c2.cacheable ||
+            c1.drmMode != c2.drmMode ||
+            c1.narrowRgb != c2.narrowRgb;
+}
+
+static inline bool gsc_src_cfg_changed(exynos_gsc_img &c1, exynos_gsc_img &c2)
+{
+    return gsc_dst_cfg_changed(c1, c2) ||
+            c1.fw != c2.fw ||
+            c1.fh != c2.fh;
+}
+
+static void exynos5_free_gsc_bufs(exynos5_hwc_composer_device_t *pdev)
+{
+    exynos5_gsc_data_t &gsc_data = pdev->gsc;
+    for (size_t i = 0; i < NUM_GSC_DST_BUFS; i++) {
+        if (gsc_data.dst_buf[i]) {
+            pdev->alloc_device->free(pdev->alloc_device, gsc_data.dst_buf[i]);
+            gsc_data.dst_buf[i] = NULL;
+        }
+    }
+}
+
+static void exynos5_cleanup_gsc_m2m(exynos5_hwc_composer_device_t *pdev)
+{
+    exynos5_gsc_data_t &gsc_data = pdev->gsc;
+    if (!gsc_data.gsc)
+        return;
+
+    ALOGV("closing gscaler %d", FIMD_GSC_UNIT);
+
+    exynos_gsc_stop_exclusive(gsc_data.gsc);
+    exynos_gsc_destroy(gsc_data.gsc);
+    exynos5_free_gsc_bufs(pdev);
+    memset(&gsc_data, 0, sizeof(gsc_data));
+}
+
+/*
+ * Convert one layer into an RGBX buffer the size of its displayFrame.
+ * On success *out_fence is the gscaler's destination release fence (to be
+ * handed to FIMD as the window's acquire fence). The source buffer is free
+ * again when this returns, as the 0.x set() contract requires.
+ */
+static int exynos5_config_gsc_m2m(hwc_layer_t &layer,
+        exynos5_hwc_composer_device_t *pdev, int dst_format,
+        hwc_rect_t *sourceCrop, int *out_fence)
+{
+    exynos5_gsc_data_t *gsc_data = &pdev->gsc;
+    alloc_device_t *alloc_device = pdev->alloc_device;
+    private_handle_t *src_handle = private_handle_t::dynamicCast(layer.handle);
+    buffer_handle_t dst_buf;
+    private_handle_t *dst_handle;
+    int ret = 0;
+
+    *out_fence = -1;
+
+    exynos_gsc_img src_cfg, dst_cfg;
+    memset(&src_cfg, 0, sizeof(src_cfg));
+    memset(&dst_cfg, 0, sizeof(dst_cfg));
+
+    src_cfg.x = layer.sourceCrop.left;
+    src_cfg.y = layer.sourceCrop.top;
+    src_cfg.w = WIDTH(layer.sourceCrop);
+    src_cfg.fw = src_handle->stride;
+    src_cfg.h = HEIGHT(layer.sourceCrop);
+    src_cfg.fh = src_handle->vstride;
+    src_cfg.yaddr = src_handle->fd;
+    if (exynos5_format_is_ycrcb(src_handle->format)) {
+        src_cfg.uaddr = src_handle->fd2;
+        src_cfg.vaddr = src_handle->fd1;
+    } else {
+        src_cfg.uaddr = src_handle->fd1;
+        src_cfg.vaddr = src_handle->fd2;
+    }
+    if (src_handle->format != HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_FULL)
+        src_cfg.format = src_handle->format;
+    else
+        src_cfg.format = HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP;
+    src_cfg.drmMode = 0;
+    /* ICS producers finish before queueing: no acquire fences */
+    src_cfg.acquireFenceFd = -1;
+    src_cfg.releaseFenceFd = -1;
+    src_cfg.mem_type = GSC_MEM_DMABUF;
+
+    dst_cfg.x = 0;
+    dst_cfg.y = 0;
+    dst_cfg.w = WIDTH(layer.displayFrame);
+    dst_cfg.h = HEIGHT(layer.displayFrame);
+    dst_cfg.rot = layer.transform;
+    dst_cfg.drmMode = 0;
+    dst_cfg.format = dst_format;
+    dst_cfg.mem_type = GSC_MEM_DMABUF;
+    if (src_handle->format == HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_FULL)
+        dst_cfg.narrowRgb = 0;
+    else
+        dst_cfg.narrowRgb = !exynos5_format_is_rgb(src_handle->format);
+
+    ALOGV("source configuration:");
+    ALOGV("\tx = %u, y = %u, w = %u, h = %u, fw = %u, fh = %u, format = %u",
+            src_cfg.x, src_cfg.y, src_cfg.w, src_cfg.h, src_cfg.fw,
+            src_cfg.fh, src_cfg.format);
+
+    bool reconfigure = gsc_src_cfg_changed(src_cfg, gsc_data->src_cfg) ||
+            gsc_dst_cfg_changed(dst_cfg, gsc_data->dst_cfg);
+
+    if (reconfigure) {
+        int dst_stride;
+        int usage = GRALLOC_USAGE_SW_READ_NEVER |
+                GRALLOC_USAGE_SW_WRITE_NEVER |
+                GRALLOC_USAGE_HW_COMPOSER;
+
+        int w = ALIGN(dst_cfg.w, GSC_DST_W_ALIGNMENT_RGB888);
+        int h = ALIGN(dst_cfg.h, GSC_DST_H_ALIGNMENT_RGB888);
+
+        exynos5_free_gsc_bufs(pdev);
+        for (size_t i = 0; i < NUM_GSC_DST_BUFS; i++) {
+            ret = alloc_device->alloc(alloc_device, w, h,
+                    HAL_PIXEL_FORMAT_RGBX_8888, usage, &gsc_data->dst_buf[i],
+                    &dst_stride);
+            if (ret < 0) {
+                ALOGE("failed to allocate destination buffer: %s",
+                        strerror(-ret));
+                goto err_alloc;
+            }
+        }
+
+        gsc_data->current_buf = 0;
+    }
+
+    dst_buf = gsc_data->dst_buf[gsc_data->current_buf];
+    dst_handle = private_handle_t::dynamicCast(dst_buf);
+
+    dst_cfg.fw = dst_handle->stride;
+    dst_cfg.fh = dst_handle->vstride;
+    dst_cfg.yaddr = dst_handle->fd;
+    /* the previous use of this buffer was retired before the last set() returned */
+    dst_cfg.acquireFenceFd = -1;
+    dst_cfg.releaseFenceFd = -1;
+
+    ALOGV("destination configuration:");
+    ALOGV("\tx = %u, y = %u, w = %u, h = %u, fw = %u, fh = %u, format = %u",
+            dst_cfg.x, dst_cfg.y, dst_cfg.w, dst_cfg.h, dst_cfg.fw,
+            dst_cfg.fh, dst_cfg.format);
+
+    if ((int)dst_cfg.w != WIDTH(layer.displayFrame))
+        ALOGV("padding %u x %u output to %u x %u and cropping to {%u,%u,%u,%u}",
+                WIDTH(layer.displayFrame), HEIGHT(layer.displayFrame),
+                dst_cfg.w, dst_cfg.h, sourceCrop->left, sourceCrop->top,
+                sourceCrop->right, sourceCrop->bottom);
+
+    if (gsc_data->gsc) {
+        ALOGV("reusing open gscaler %d", FIMD_GSC_UNIT);
+    } else {
+        ALOGV("opening gscaler %d", FIMD_GSC_UNIT);
+        gsc_data->gsc = exynos_gsc_create_exclusive(FIMD_GSC_UNIT,
+                GSC_M2M_MODE, GSC_DUMMY, true);
+        if (!gsc_data->gsc) {
+            ALOGE("failed to create gscaler handle");
+            ret = -1;
+            goto err_alloc;
+        }
+    }
+
+    if (reconfigure) {
+        ret = exynos_gsc_stop_exclusive(gsc_data->gsc);
+        if (ret < 0) {
+            ALOGE("failed to stop gscaler %d", FIMD_GSC_UNIT);
+            goto err_gsc_config;
+        }
+
+        ret = exynos_gsc_config_exclusive(gsc_data->gsc, &src_cfg, &dst_cfg);
+        if (ret < 0) {
+            ALOGE("failed to configure gscaler %d", FIMD_GSC_UNIT);
+            goto err_gsc_config;
+        }
+    }
+
+    ret = exynos_gsc_run_exclusive(gsc_data->gsc, &src_cfg, &dst_cfg);
+    if (ret < 0) {
+        ALOGE("failed to run gscaler %d", FIMD_GSC_UNIT);
+        goto err_gsc_config;
+    }
+
+    gsc_data->src_cfg = src_cfg;
+    gsc_data->dst_cfg = dst_cfg;
+
+    /* the source must be free when set() returns */
+    exynos5_wait_fence(src_cfg.releaseFenceFd);
+    gsc_data->src_cfg.releaseFenceFd = -1;
+
+    *out_fence = dst_cfg.releaseFenceFd;
+    gsc_data->dst_cfg.releaseFenceFd = -1;
+    return 0;
+
+err_gsc_config:
+    exynos_gsc_destroy(gsc_data->gsc);
+    gsc_data->gsc = NULL;
+err_alloc:
+    exynos5_free_gsc_bufs(pdev);
+    memset(&gsc_data->src_cfg, 0, sizeof(gsc_data->src_cfg));
+    memset(&gsc_data->dst_cfg, 0, sizeof(gsc_data->dst_cfg));
+    return ret;
+}
+#endif
+
 static int exynos5_post_fimd(exynos5_hwc_composer_device_t *pdev,
         hwc_layer_list_t *list)
 {
@@ -624,6 +1033,29 @@ static int exynos5_post_fimd(exynos5_hwc_composer_device_t *pdev,
                 hwc_layer_t &layer = list->hwLayers[layer_idx];
                 private_handle_t *handle =
                         private_handle_t::dynamicCast(layer.handle);
+#ifdef HWC_ICS_GSCALER
+                if (pdata->gsc_map[i]) {
+                    hwc_rect_t sourceCrop = { 0, 0,
+                            WIDTH(layer.displayFrame), HEIGHT(layer.displayFrame) };
+                    int fence;
+                    int err = exynos5_config_gsc_m2m(layer, pdev,
+                            HAL_PIXEL_FORMAT_RGBX_8888, &sourceCrop, &fence);
+                    if (err < 0) {
+                        ALOGE("failed to configure gscaler for layer %d",
+                                layer_idx);
+                        pdata->gsc_map[i] = false;
+                        continue;
+                    }
+
+                    exynos5_gsc_data_t &gsc = pdev->gsc;
+                    private_handle_t *dst_handle = private_handle_t::dynamicCast(
+                            gsc.dst_buf[gsc.current_buf]);
+                    exynos5_config_handle(dst_handle, sourceCrop,
+                            layer.displayFrame, layer.blending, config[i], pdev);
+                    config[i].fence_fd = fence;
+                    gsc.current_buf = (gsc.current_buf + 1) % NUM_GSC_DST_BUFS;
+                } else
+#endif
                 exynos5_config_handle(handle, layer.sourceCrop,
                         layer.displayFrame, layer.blending, config[i], pdev);
             }
@@ -638,6 +1070,9 @@ static int exynos5_post_fimd(exynos5_hwc_composer_device_t *pdev,
 
     win_data.fence = -1;
     int ret = ioctl(pdev->fd, S3CFB_WIN_CONFIG, &win_data);
+    for (size_t i = 0; i < NUM_HW_WINDOWS; i++)
+        if (config[i].fence_fd != -1)
+            close(config[i].fence_fd);
     if (ret < 0) {
         ALOGE("ioctl S3CFB_WIN_CONFIG failed: %s", strerror(errno));
         return ret;
@@ -645,6 +1080,11 @@ static int exynos5_post_fimd(exynos5_hwc_composer_device_t *pdev,
 
     memcpy(pdev->last_config, win_data.config, sizeof(win_data.config));
     pdev->last_fb_window = pdata->fb_window;
+
+#ifdef HWC_ICS_GSCALER
+    if (!pdev->gsc_used)
+        exynos5_cleanup_gsc_m2m(pdev);
+#endif
 
     /*
      * The retire fence signals once this configuration is latched, i.e.
@@ -706,8 +1146,12 @@ static int exynos5_set(hwc_composer_device_t *dev, hwc_display_t dpy,
             (exynos5_hwc_composer_device_t *)dev;
 
     /* dpy, sur and list all NULL: the screen is turning off */
-    if (!dpy && !sur && !list)
+    if (!dpy && !sur && !list) {
+#ifdef HWC_ICS_GSCALER
+        exynos5_cleanup_gsc_m2m(pdev);
+#endif
         return exynos5_blank(pdev, true);
+    }
 
     if (pdev->blanked)
         exynos5_blank(pdev, false);
@@ -715,8 +1159,13 @@ static int exynos5_set(hwc_composer_device_t *dev, hwc_display_t dpy,
     if (!list || !list->numHwLayers) {
         /* everything composed by GLES into the framebuffer */
         pdev->bufs.fb_window = 0;
-        for (size_t i = 0; i < NUM_HW_WINDOWS; i++)
+        for (size_t i = 0; i < NUM_HW_WINDOWS; i++) {
             pdev->bufs.overlay_map[i] = -1;
+            pdev->bufs.gsc_map[i] = false;
+        }
+#ifdef HWC_ICS_GSCALER
+        pdev->gsc_used = false;
+#endif
     }
 
     /* gralloc's fb_post() hands us the framebuffer during the swap */
@@ -785,6 +1234,10 @@ static int exynos5_close(hw_device_t *device)
 {
     exynos5_hwc_composer_device_t *dev =
             (exynos5_hwc_composer_device_t *)device;
+#ifdef HWC_ICS_GSCALER
+    exynos5_cleanup_gsc_m2m(dev);
+#endif
+    gralloc_close(dev->alloc_device);
     close(dev->fd);
     free(dev);
     return 0;
@@ -815,11 +1268,17 @@ static int exynos5_open(const struct hw_module_t *module, const char *name,
     }
     dev->gralloc_module = (private_module_t *)gralloc;
 
+    ret = gralloc_open(gralloc, &dev->alloc_device);
+    if (ret) {
+        ALOGE("failed to open gralloc alloc device");
+        goto err_get_module;
+    }
+
     dev->fd = open("/dev/graphics/fb0", O_RDWR);
     if (dev->fd < 0) {
         ALOGE("failed to open framebuffer");
         ret = dev->fd;
-        goto err_get_module;
+        goto err_open_fb;
     }
 
     if (ioctl(dev->fd, FBIOGET_VSCREENINFO, &info) == -1) {
@@ -853,6 +1312,8 @@ static int exynos5_open(const struct hw_module_t *module, const char *name,
 
 err_ioctl:
     close(dev->fd);
+err_open_fb:
+    gralloc_close(dev->alloc_device);
 err_get_module:
     free(dev);
     return ret;

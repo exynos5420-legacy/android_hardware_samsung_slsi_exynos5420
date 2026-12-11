@@ -28,6 +28,16 @@ LOCAL_C_INCLUDES := \
 	$(LOCAL_PATH)/../include \
 	$(TOP)/hardware/samsung_slsi/exynos/include
 
+# M2M gscaler path (YUV, scaled and rotated layers) needs the insignal libs
+ifeq ($(TARGET_SLSI_VARIANT),insignal)
+LOCAL_CFLAGS += -DHWC_ICS_GSCALER
+LOCAL_SHARED_LIBRARIES += libexynosgscaler libexynosv4l2 libexynosutils
+LOCAL_C_INCLUDES += \
+	$(TOP)/hardware/samsung_slsi/exynos5-insignal/include \
+	$(TOP)/hardware/samsung_slsi/exynos/libexynosutils \
+	$(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ/usr/include
+endif
+
 LOCAL_SRC_FILES := ExynosHWC_ics.cpp
 
 LOCAL_MODULE := hwcomposer.$(TARGET_BOARD_PLATFORM)

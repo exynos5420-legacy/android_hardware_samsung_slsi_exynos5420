@@ -245,7 +245,7 @@ int fb_device_open(hw_module_t const* module, const char* name,
     dev->common.version = 0;
     dev->common.module = const_cast<hw_module_t*>(module);
     dev->common.close = fb_close;
-    dev->setSwapInterval = 0;
+    dev->setSwapInterval = fb_setSwapInterval;
     dev->post = fb_post;
     dev->setUpdateRect = 0;
     dev->compositionComplete = 0;

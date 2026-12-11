@@ -1140,13 +1140,14 @@ static int exynos5_blank(exynos5_hwc_composer_device_t *pdev, bool blank)
     int err = ioctl(pdev->fd, FBIOBLANK,
             blank ? FB_BLANK_POWERDOWN : FB_BLANK_UNBLANK);
     if (err < 0) {
-        if (errno == EBUSY)
-            ALOGI("%sblank ioctl failed (display already %sblanked)",
-                    blank ? "" : "un", blank ? "" : "un");
-        else
+        if (errno == EBUSY) {
+            /* the panel is already in the requested state */
+            ALOGI("display already %sblanked", blank ? "" : "un");
+        } else {
             ALOGE("%sblank ioctl failed: %s", blank ? "" : "un",
                     strerror(errno));
-        return -errno;
+            return -errno;
+        }
     }
 
     pdev->blanked = blank;
@@ -1276,6 +1277,9 @@ static int exynos5_open(const struct hw_module_t *module, const char *name,
         return -ENOMEM;
     }
     dev->retire_fence = -1;
+    /* the panel state is unknown (a previous SurfaceFlinger may have left
+     * it powered down): unblank with the first frame */
+    dev->blanked = true;
 
     ret = hw_get_module(GRALLOC_HARDWARE_MODULE_ID, &gralloc);
     if (ret) {

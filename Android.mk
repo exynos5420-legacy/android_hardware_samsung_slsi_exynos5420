@@ -8,4 +8,6 @@ include $(EXYNOS5420_PATH)/libion/Android.mk
 include $(EXYNOS5420_PATH)/libpower/Android.mk
 # gralloc + KitKat Mali GLES (GPU)
 include $(EXYNOS5420_PATH)/gralloc/Android.mk
+# MobiCore t-base daemon + client (fingerprint trustlets)
+include $(EXYNOS5420_PATH)/mobicore/Android.mk
 endif

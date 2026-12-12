@@ -37,6 +37,7 @@ include $(LOCAL_PATH)/Kernel/Android.mk
 # Import logwrapper
 include $(LOG_WRAPPER)/Android.mk
 
+LOCAL_PRELINK_MODULE := false
 include $(BUILD_SHARED_LIBRARY)
 
 # Daemon Application
@@ -74,6 +75,7 @@ include $(LOCAL_PATH)/Kernel/Android.mk
 # Logwrapper
 include $(LOG_WRAPPER)/Android.mk
 
+LOCAL_PRELINK_MODULE := false
 include $(BUILD_EXECUTABLE)
 
 # Registry Shared Library
@@ -101,6 +103,7 @@ include $(LOCAL_PATH)/Registry/Android.mk
 # Import logwrapper
 include $(LOG_WRAPPER)/Android.mk
 
+LOCAL_PRELINK_MODULE := false
 include $(BUILD_SHARED_LIBRARY)
 
 
@@ -121,6 +124,7 @@ include $(LOCAL_PATH)/PaApi/Android.mk
 include $(LOG_WRAPPER)/Android.mk
 
 LOCAL_SHARED_LIBRARIES += libMcClient
+LOCAL_PRELINK_MODULE := false
 include $(BUILD_SHARED_LIBRARY)
 
 # =============================================================================

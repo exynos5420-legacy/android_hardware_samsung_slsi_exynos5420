@@ -10,7 +10,7 @@ LOCAL_SHARED_LIBRARIES := liblog libcutils libion libutils
 
 LOCAL_C_INCLUDES := \
 	$(LOCAL_PATH)/../include \
-	hardware/samsung_slsi/libion/include \
+	hardware/samsung_slsi/exynos5420/libion/include \
 	hardware/samsung_slsi/exynos/include \
 	hardware/samsung_slsi/exynos5-insignal/include \
 	$(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ/usr/include
